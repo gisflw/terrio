@@ -11,16 +11,20 @@
 //!
 //! # One pool, which survives `fork()`
 //!
-//! All of terrio's parallel and background work runs on this module's pool, through its
-//! functions:
+//! Terrio's Rayon work runs on this module's pool. Use these functions for parallel and
+//! background work:
 //!
 //! - the `map_*`, `for_each_owned*` and `chunks_mut*` functions, for data parallelism;
-//! - `spawn`, for work in the background (native builds);
+//! - `spawn`, for background work (inline in a limited native scope);
 //! - `with_waiting_workers`, for scoped native I/O workers, cancelled and joined before a fork;
 //! - [`install`], around rayon code that cannot be written with the functions above, and around
 //!   a call into a dependency that parallelizes with rayon by itself (`jpeg-decoder`,
 //!   `jxl-oxide`): rayon's free functions and parallel iterators run on the pool of the thread
-//!   that calls them, so inside [`install`] they run on this one.
+//!   that calls them, so in its unrestricted branch they run on this one. A limited scope
+//!   requests an explicit serial implementation through [`install`].
+//!
+//! In a limited native scope, extra worker threads must reserve slots and enter the captured
+//! execution context. Reservations and worker joins stay within the existing fork gate.
 //!
 //! Nothing else may use rayon's global pool (`rayon::spawn`, `rayon::join`, `rayon::scope`, a
 //! parallel iterator outside [`install`]) or start a pool of its own. The reason is `fork()`,
@@ -50,6 +54,13 @@
 
 #[cfg(threads)]
 use rayon::prelude::*;
+
+#[cfg(not(target_family = "wasm"))]
+mod scoped;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use scoped::Execution;
+#[cfg(not(target_family = "wasm"))]
+pub use scoped::{ThreadBudget, with_serial_execution, with_thread_limit};
 
 /// The pool of native builds, one per process (see the module's documentation).
 #[cfg(not(target_family = "wasm"))]
@@ -98,7 +109,6 @@ mod native {
     static FORKS: AtomicU64 = AtomicU64::new(0);
 
     /// The generation of guards belonging to this process, advanced in the child after a fork.
-    #[cfg(threads)]
     pub(super) fn fork_generation() -> u64 {
         FORKS.load(Ordering::Acquire)
     }
@@ -541,17 +551,24 @@ impl Drop for ForkInProgress {
 
 /// Runs a native I/O batch with its worker threads counted until they have joined. A fork
 /// cancels the batch before waiting for its threads. When a fork already holds background
-/// work back, `work(false)` runs without worker threads instead, as map_waiting's fallback does.
+/// work back or no execution slots are free, the batch runs on the caller.
 #[cfg(remote)]
-pub(crate) fn with_waiting_workers<R>(cancel: std::sync::Arc<std::sync::atomic::AtomicBool>, work: impl FnOnce(bool) -> R) -> R {
-    if let Some(_running) = count_scoped_workers() {
+pub(crate) fn with_waiting_workers<R>(
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    requested: usize,
+    work: impl FnOnce(usize, &Execution) -> R,
+) -> R {
+    let execution = Execution::capture();
+    if let Some(_running) = count_scoped_workers()
+        && let Some(workers) = execution.reserve(requested, 1)
+    {
         #[cfg(unix)]
         let _cancel = native::cancel_on_fork(cancel);
         #[cfg(not(unix))]
         let _ = cancel;
-        work(true)
+        work(workers.count, &execution)
     } else {
-        work(false)
+        work(0, &execution)
     }
 }
 
@@ -673,7 +690,7 @@ fn pool_for(coarse: bool, pieces: usize, split: usize) -> Option<Pool> {
 pub(crate) fn threads() -> usize {
     #[cfg(not(target_family = "wasm"))]
     {
-        native::pool().current_num_threads()
+        Execution::capture().threads()
     }
     #[cfg(target_family = "wasm")]
     {
@@ -685,19 +702,21 @@ pub(crate) fn threads() -> usize {
     }
 }
 
-/// Runs `f` on terrio's thread pool natively, and returns its result; in WebAssembly, on the
-/// calling thread. For rayon code that the other functions cannot express, and for calls into a
-/// dependency that parallelizes with rayon by itself: their parallel work then runs on this pool,
-/// never on rayon's global pool (see the module's documentation). `f` runs on a thread of the
-/// pool, so it does not see the calling thread's thread-local state (`config`, `warnings`).
-pub(crate) fn install<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+/// Runs a dependency or other custom Rayon code on terrio's pool natively. A bounded
+/// scope calls `f(false)` on the caller instead: that arm must use a serial implementation
+/// or return an unsupported error. The ordinary branch may use Rayon's free functions only
+/// on native targets. It does not see the caller's thread-local configuration or warnings.
+pub(crate) fn install<R: Send>(f: impl FnOnce(bool) -> R + Send) -> R {
     #[cfg(not(target_family = "wasm"))]
     {
-        without_stealing(|| native::pool().install(f))
+        if Execution::active() {
+            return f(false);
+        }
+        without_stealing(|| native::pool().install(|| f(true)))
     }
     #[cfg(target_family = "wasm")]
     {
-        f()
+        f(true)
     }
 }
 
@@ -710,13 +729,36 @@ pub(crate) fn install<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 /// refuses the thread, the worker waits itself.
 #[cfg(not(target_family = "wasm"))]
 fn without_stealing<R: Send>(wait: impl FnOnce() -> R + Send) -> R {
-    if rayon::current_thread_index().is_none() || native::started().is_some_and(|p| p.current_thread_index().is_some()) {
+    if !needs_waiter() {
         return wait();
     }
+    wait_from_another_thread(wait).unwrap_or_else(|wait| wait())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[inline]
+fn needs_waiter() -> bool {
+    rayon::current_thread_index().is_some() && !native::started().is_some_and(|p| p.current_thread_index().is_some())
+}
+
+/// Like [`without_stealing`], but leaves the wait unused when a foreign worker cannot get a
+/// waiter. Scoped calls can then run serially on the original thread without running other jobs
+/// on its stack under their execution context.
+#[cfg(not(target_family = "wasm"))]
+fn try_without_stealing<R: Send, F: FnOnce() -> R + Send>(wait: F) -> Result<R, F> {
+    if !needs_waiter() {
+        return Ok(wait());
+    }
+    wait_from_another_thread(wait)
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[cold]
+fn wait_from_another_thread<R: Send, F: FnOnce() -> R + Send>(wait: F) -> Result<R, F> {
     #[cfg(unix)]
     native::register();
     let Some(running) = native::Running::enter() else {
-        return wait();
+        return Err(wait);
     };
     let wait = std::sync::Mutex::new(Some(wait));
     let take = || wait.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().expect("the wait runs once");
@@ -725,10 +767,9 @@ fn without_stealing<R: Send>(wait: impl FnOnce() -> R + Send) -> R {
     });
     drop(running);
     match waited {
-        Some(waited) => waited.unwrap_or_else(|p| std::panic::resume_unwind(p)),
-        // Without its waiting thread, this worker waits itself and may run its pool's other jobs:
-        // this wait no longer counts for a fork.
-        None => take()(),
+        Some(waited) => Ok(waited.unwrap_or_else(|p| std::panic::resume_unwind(p))),
+        // The thread didn't start, so its closure never took the wait.
+        None => Err(take()),
     }
 }
 
@@ -744,11 +785,22 @@ fn without_stealing<R: Send>(wait: impl FnOnce() -> R + Send) -> R {
 /// the panic hook reports it, and a channel `f` would answer through is closed.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn spawn(f: impl FnOnce() + Send + 'static) {
-    native::spawn(f);
+    if Execution::active() {
+        // A background job may hold caller-owned data or answer through a channel. Under a
+        // bound, run it immediately using the caller's slot, with the pool's panic policy.
+        let _running = native::Running::enter();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    } else {
+        native::spawn(f);
+    }
 }
 
 /// Maps `f` over `0..n`, in parallel, keeping the order.
 fn map_range_on<const COARSE: bool, R: Send>(n: usize, f: impl Fn(usize) -> R + Sync + Send) -> Vec<R> {
+    #[cfg(not(target_family = "wasm"))]
+    if n >= 2 && Execution::active() {
+        return scoped::map_range(n, &f);
+    }
     #[cfg(threads)]
     if let Some(p) = pool_for(COARSE, n, 2) {
         return p.run(|parallel| if parallel { (0..n).into_par_iter().map(f).collect() } else { (0..n).map(f).collect() });
@@ -764,6 +816,10 @@ pub(crate) fn map_init<T: Sync, S, R: Send>(
     init: impl Fn() -> S + Sync + Send,
     f: impl Fn(&mut S, &T) -> R + Sync + Send,
 ) -> Vec<R> {
+    #[cfg(not(target_family = "wasm"))]
+    if items.len() >= 4 && Execution::active() {
+        return scoped::map_init(items, &init, &f);
+    }
     #[cfg(threads)]
     if let Some(p) = pool_for(true, items.len(), 4) {
         return p.run(|parallel| {
@@ -781,6 +837,10 @@ pub(crate) fn map_init<T: Sync, S, R: Send>(
 
 /// Calls `f` on each item of an owned list with its index, in parallel.
 fn for_each_owned_on<const COARSE: bool, T: Send>(items: Vec<T>, f: impl Fn(usize, T) + Sync + Send) {
+    #[cfg(not(target_family = "wasm"))]
+    if items.len() >= 2 && Execution::active() {
+        return scoped::for_each_owned(items, &f);
+    }
     #[cfg(threads)]
     if let Some(p) = pool_for(COARSE, items.len(), 2) {
         return p.run(|parallel| {
@@ -798,6 +858,10 @@ fn for_each_owned_on<const COARSE: bool, T: Send>(items: Vec<T>, f: impl Fn(usiz
 /// index, in parallel.
 fn chunks_mut_on<const COARSE: bool, T: Send>(data: &mut [T], size: usize, f: impl Fn(usize, &mut [T]) + Sync + Send) {
     let size = size.max(1);
+    #[cfg(not(target_family = "wasm"))]
+    if data.len() > size && Execution::active() {
+        return scoped::chunks_mut(data, size, &f);
+    }
     #[cfg(threads)]
     if let Some(p) = pool_for(COARSE, data.len().div_ceil(size), 2) {
         return p.run(|parallel| {
@@ -846,7 +910,9 @@ pub(crate) fn map_waiting<R: Send>(n: usize, at_once: usize, f: impl Fn(usize) -
         native::register();
     }
     #[cfg(not(target_family = "wasm"))]
-    if at_once.min(n) > 1
+    let execution = Execution::capture();
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(reserved) = execution.reserve(at_once.min(n).saturating_sub(1), 1)
         && let Some(_running) = native::Running::enter()
     {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -892,8 +958,10 @@ pub(crate) fn map_waiting<R: Send>(n: usize, at_once: usize, f: impl Fn(usize) -
         // Joined when the scope ends, before `_running` lets a fork go on. A thread the OS
         // refuses leaves its share to the others and the calling thread.
         let mut done: Vec<(usize, R)> = std::thread::scope(|s| {
-            let workers: Vec<_> = (1..at_once.min(n))
-                .map_while(|_| std::thread::Builder::new().name("terrio-wait".into()).spawn_scoped(s, || work(true)).ok())
+            let workers: Vec<_> = (0..reserved.count)
+                .map_while(|_| {
+                    std::thread::Builder::new().name("terrio-wait".into()).spawn_scoped(s, || execution.enter(|| work(true))).ok()
+                })
                 .collect();
             let mut done = work(false);
             for w in workers {
@@ -921,6 +989,10 @@ pub(crate) fn map_range_init_coarse<S, R: Send>(
     init: impl Fn() -> S + Sync + Send,
     f: impl Fn(&mut S, usize) -> R + Sync + Send,
 ) -> Vec<R> {
+    #[cfg(not(target_family = "wasm"))]
+    if n >= 2 && Execution::active() {
+        return scoped::map_range_init(n, &init, &f);
+    }
     #[cfg(threads)]
     if let Some(p) = pool_for(true, n, 2) {
         return p.run(|parallel| {
@@ -1109,7 +1181,7 @@ mod tests {
             let holder = std::thread::spawn(move || {
                 Pool(native::pool()).run(move |parallel| {
                     assert!(parallel);
-                    assert_eq!(install(|| rayon::join(threads, threads)), (2, 2));
+                    assert_eq!(install(|_| rayon::join(threads, threads)), (2, 2));
                     entered.send(()).unwrap();
                     done.recv_timeout(Duration::from_secs(10)).unwrap();
                 });
@@ -1175,7 +1247,7 @@ mod tests {
             crate::set_max_threads(2).unwrap();
             let check = || {
                 let (send, recv) = mpsc::channel();
-                spawn(move || send.send(install(|| rayon::join(threads, threads))).unwrap());
+                spawn(move || send.send(install(|_| rayon::join(threads, threads))).unwrap());
                 assert_eq!(recv.recv_timeout(Duration::from_secs(10)), Ok((2, 2)));
                 assert_eq!(native::threads_warmed(), (2, 2));
                 true
@@ -1207,7 +1279,7 @@ mod tests {
                 spawn(move || tx.send(()).unwrap());
                 let spawned = rx.recv_timeout(std::time::Duration::from_secs(10)).is_ok();
                 // A dependency's rayon calls (here `rayon::join`) inside `install`.
-                let joined = install(|| rayon::join(|| 1, || 2)) == (1, 2);
+                let joined = install(|_| rayon::join(|| 1, || 2)) == (1, 2);
                 mapped && chunked && spawned && joined
             });
             assert_eq!(exit, Some(0), "the child hung (None) or failed (1)");
@@ -1275,9 +1347,9 @@ mod tests {
 
     #[test]
     fn install_runs_on_terrios_pool() {
-        let name = install(|| std::thread::current().name().map(str::to_string));
+        let name = install(|_| std::thread::current().name().map(str::to_string));
         assert!(name.as_deref().is_some_and(|n| n.starts_with("terrio-par-")), "{name:?}");
-        let nested = install(rayon::current_num_threads);
+        let nested = install(|_| rayon::current_num_threads());
         assert_eq!(nested, threads());
         // Work rayon would not split stays on the calling thread, as on rayon's global pool.
         let caller = std::thread::current().id();
@@ -1462,7 +1534,7 @@ mod tests {
             // The running job: two halves; the second is taken by another thread, so the job's own
             // thread, once its half is done, waits for it, running queued work meanwhile.
             spawn(move || {
-                install(|| {
+                install(|_| {
                     rayon::join(
                         || {
                             wait_for(&s);
@@ -1626,11 +1698,11 @@ mod tests {
             let cancel = Arc::new(AtomicBool::new(false));
             let (sent, result) = std::sync::mpsc::channel();
             let mut forking = None;
-            with_waiting_workers(cancel.clone(), |parallel| {
-                assert!(parallel);
+            with_waiting_workers(cancel.clone(), 4, |workers, _| {
+                assert_eq!(workers, 4);
                 // A nested scope may share the cancellation flag. Dropping it removes one
                 // registry entry, while the enclosing batch remains cancellable and counted.
-                assert!(with_waiting_workers(cancel.clone(), |nested| nested));
+                assert!(with_waiting_workers(cancel.clone(), 4, |workers, _| workers == 4));
                 forking = Some(std::thread::spawn(move || {
                     native::begin_fork();
                     sent.send(()).unwrap();
@@ -1643,7 +1715,7 @@ mod tests {
                 }
                 assert!(wait_for(&cancel, 10), "the fork must cancel the active batch");
                 assert!(result.try_recv().is_err(), "the fork must wait for this scope to end");
-                let serial = with_waiting_workers(Arc::new(AtomicBool::new(false)), |parallel| !parallel);
+                let serial = with_waiting_workers(Arc::new(AtomicBool::new(false)), 4, |workers, _| workers == 0);
                 assert!(serial, "nested work during a fork must fall back without waiting");
             });
             result.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -1656,7 +1728,7 @@ mod tests {
             assert!(late.load(Ordering::SeqCst));
             drop(registration);
             native::end_fork();
-            with_waiting_workers(Arc::new(AtomicBool::new(false)), |parallel| parallel)
+            with_waiting_workers(Arc::new(AtomicBool::new(false)), 4, |workers, _| workers == 4)
         });
     }
 
@@ -1714,7 +1786,7 @@ mod tests {
             spawn(move || {
                 e.store(true, Ordering::Release);
                 wait_for(&g, 30);
-                install(|| rayon::join(move || spawn(move || q.store(true, Ordering::Release)), move || h.store(true, Ordering::Release)));
+                install(|_| rayon::join(move || spawn(move || q.store(true, Ordering::Release)), move || h.store(true, Ordering::Release)));
             });
             if !wait_for(&entered, 10) {
                 return false;
