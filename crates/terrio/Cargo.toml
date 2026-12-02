@@ -274,6 +274,10 @@ name = "ehdr_overviews"
 path = "tests/ehdr_overviews.rs"
 
 [[test]]
+name = "hfa_lazy_overviews"
+path = "tests/hfa_lazy_overviews.rs"
+
+[[test]]
 name = "entry_allow_list"
 path = "tests/entry_allow_list.rs"
 
@@ -417,6 +421,16 @@ path = "tests/tiff_chunk_tables.rs"
 [[test]]
 name = "tiles"
 path = "tests/tiles.rs"
+
+[[test]]
+name = "vector_cursor_limits"
+path = "tests/vector_cursor_limits.rs"
+required-features = ["flatgeobuf"]
+
+[[test]]
+name = "vector_cursor_reference"
+path = "tests/vector_cursor_reference.rs"
+required-features = ["flatgeobuf", "sqlite"]
 
 [[test]]
 name = "vector_stream_ranges"

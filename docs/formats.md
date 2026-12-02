@@ -192,7 +192,10 @@ archive's own opens (`tiles::open_dataset`, `TileArchive::into_dataset`), the op
 it reads any source), the catalog opens and the GDAL backend.
 The sources a VRT or a catalog opens are rasters opened too: each is checked when it is opened, a
 VRT's when a read first needs it. Readers that read a header first refuse a raster before decoding
-any of its pixels; the Imagine reader reads its whole file, without decoding it, before its header.
+any of its pixels, including the ERDAS Imagine (`.img`) lazy-open APIs (`LazyRaster::open`,
+`open_raster_lazy` and `memory::open_raster_lazy_bytes`), which read only the node tree and
+metadata headers at open (eager opens, including `open_raster` and the in-memory `open_bytes` /
+`open_raster_bytes` codec path, still preflight those headers before reading pixels).
 Esri ASCII and GRASS ASCII grids, PCRaster, DTED and Esri binary grids preflight their headers
 before allocating or parsing pixels. ASCII allocation bounds also apply when both
 options are unset. The fallback Esri reader uses Float64 samples; the GRASS reader
@@ -516,6 +519,23 @@ complex packing (so bands whose nodata value occurs in the data are refused unle
 stores it as data is asked for), PNG and JPEG 2000 packing, Mercator, polar stereographic, Lambert
 azimuthal equal area and one-parallel Lambert conformal grids, `PDS_TEMPLATE_ASSEMBLED_VALUES`, and
 several fields in one message (`WRITE_SUBGRIDS`).
+
+ERDAS Imagine (`.img`, HFA) rasters are read lazily in place, tile by tile, from local files and
+in-memory buffers (including WebAssembly): lazy opens (`LazyRaster::open`, `open_raster_lazy` and
+`memory::open_raster_lazy_bytes`) read only the HFA node tree, layer headers, georeferencing
+(`Eprj_MapInfo` and single-step affine `XForm0` polynomials), CRS (`ProjectionX` ESRI PE string),
+and (for local files) PAM `.aux.xml` sidecars without loading pixel data. A window read decodes
+only the blocks it touches, supporting tiled and single-block layouts, uncompressed blocks for all
+HFA pixel types — 1-, 2- and 4-bit unsigned (`NBITS`), Byte, Int8, UInt16, Int16, UInt32, Int32,
+Float32, Float64, CFloat32 and CFloat64 — run-length compressed blocks for 1- through 32-bit
+non-complex types (compressed 64-bit `Float64` and complex `CFloat32`/`CFloat64` blocks are
+unsupported, matching GDAL 3.13.3), and per-band nodata. For local file-backed opens, external
+`.ige` spill files (including >2 GiB rasters and their per-layer valid-block bitmaps) are also
+supported; in-memory-only opens cannot access external `.ige` spill files or external sidecars.
+Reduced-resolution overviews are exposed in GDAL's order from internal `Eimg_Layer_SubSample`
+layers (`RRDNamesList` or direct children), and for local files from external `.rrd` and HFA
+`.aux` sidecars (including renamed `.img`/`.rrd` pairs) or, when no HFA overviews are present,
+external GeoTIFF `.ovr` sidecars.
 
 Raw-layout rasters (SRTM HGT tiles, EHdr, ENVI, SAGA, ERS, Idrisi and Surfer 6 binary grids) are
 read in place, as GDAL's raw drivers read them: opening reads the header (for SRTM tiles, only the
@@ -1410,6 +1430,25 @@ geometry-column options to distinguish it from coordinate-like attributes.
   dimensions or out-of-bounds/decreasing part ends. In builds with the optional GDAL backend,
   eager opens can retry a native refusal through GDAL and retain GDAL's admission behavior.
   Range-backed and streaming FlatGeobuf reads use the native checks in either build.
+- **Feature cursors** in Rust (`terrio::vector::cursor`) read a named layer of a local
+  FlatGeobuf or GeoPackage. They expose stored field and geometry declarations, even for
+  empty layers. They can scan attributes without building geometries and reread a selected
+  feature through an opaque token issued by the same cursor. Geometry reads keep ring closing
+  coordinates and Z/M. The scan ordinal follows FlatGeobuf file order or signed SQLite rowid
+  order. A GeoPackage declares a native feature ID only when it has an `INTEGER PRIMARY KEY`
+  rowid alias. FlatGeobuf has no separate native ID. Keep the file unchanged while using a
+  cursor. GeoPackage cursors require a checkpointed database and a rowid table with stored
+  columns. Record and metadata limits are checked on encoded sizes, and the batch limit also
+  charges decoded feature and value capacities. Each feature is also checked against that
+  byte limit before allocating its decoded coordinates, parts, and attributes. The cursor
+  refuses values it cannot preserve, such as oversized unsigned integers, unsupported geometry
+  encodings, and WKB collections with mixed dimensional declarations. A GeoPackage REAL
+  attribute that stores NaN is refused, because SQLite and GDAL read it as NULL; SQLite itself
+  never stores one, so only other writers produce it. A FlatGeobuf Float64 NaN is kept as stored,
+  while a Float32 NaN is refused because widening it would not preserve its payload. A GeoPackage
+  `GEOMETRYCOLLECTION` column also admits its multipart subtypes. Scans with `GeometryRead::Omit`
+  still read each record but do not decode its geometry, so a geometry that a decoding read
+  refuses is reported only when that feature's geometry is decoded.
 - **Streaming**: GeoPackage, FlatGeobuf, GeoParquet, Shapefile, GeoJSON, GeoJSONSeq and CSV
   layers are read a chunk of features at a time (GeoPackages a leaf page of the table at a time,
   through the R-tree with `--spat`; GeoParquet a record batch at a time), and FlatGeobuf,

@@ -521,6 +521,21 @@ for regional sources. A full-world filter on constant rows gives the global
 mean. These replace finite-edge expectations that conflict with periodic
 source extension, across both kernel versions and exact/approximate transforms.
 
+## Declared vector feature cursors
+
+`cargo test -p terrio --lib vector::cursor::tests` checks empty declarations, exact
+ring coordinates, both FlatGeobuf index modes, signed GeoPackage IDs, locators,
+and refusal of oversized or unsupported records. `cargo test -p terrio --test
+vector_cursor_limits` tests a FlatGeobuf record with repeated references to one
+coordinate array. On Linux, an isolated subprocess verifies refusal before the
+decoded array would exceed its address-space limit. The `vector-cursor` conformance
+suite compares the Rust cursor's declared field names and types, CRS authority
+code, native GeoPackage IDs, field values, and geometry WKB against GDAL/OGR. It
+uses `UScounties.fgb`, `countries.gpkg`, and an unindexed FlatGeobuf written by
+GDAL from `countries.geojson` in a temporary directory. Run
+`python scripts/conformance.py DATA --only vector-cursor --strict` with the GDAL
+Python bindings installed. The real-data check only runs on explicit request.
+
 ## Vector source ranges
 
 `python/tests/test_pyogrio_buffer_sources.py` compares named files with bytes,
@@ -1530,6 +1545,7 @@ large compressed GeoTIFF. Here `default` selects the environment's ordinary pool
 cargo build --release -p terrio --example thread_limit_latency
 RAYON_NUM_THREADS=8 target/release/examples/thread_limit_latency terrain.tif default 15
 RAYON_NUM_THREADS=8 target/release/examples/thread_limit_latency terrain.tif 2 15
+RAYON_NUM_THREADS=8 target/release/examples/thread_limit_latency terrain.tif scoped:2 15
 ```
 
 The example disables terrio's decoded-block cache, warms the file cache and reports median and
@@ -2860,6 +2876,17 @@ python scripts/make_resampled_reads_fixtures.py --check-rasterio # rasterio
 python scripts/make_resampled_reads_fixtures.py --integer-windows # GDAL 3.13.2
 python scripts/conformance.py ../terrio-data --only translate-overviews
 ```
+
+The `integer-nodata-masks` conformance suite compares native Int64 and UInt64
+GeoTIFF samples and masks with GDAL. It covers adjacent values beyond double
+precision in full, cropped, overview, and nearest reads, plus nodata weights in
+an Average read. The real-data case uses a window of `landsat7.tif` and a UInt64
+derivative of its samples. Local reference validation uses GDAL 3.10.3 and 3.12.1.
+
+The Node.js regression `native 64-bit TIFF nodata masks preserve exact integer tags`
+checks signed/unsigned BigInt pixels, native ASCII nodata tags, cropped masks and
+combined reads through the WebAssembly bindings. Its four synthetic TIFF fixtures
+were independently checked with GDAL 3.10.3.
 
 `scripts/make_resampled_reads_fixtures.py` writes small GeoTIFFs with GDAL and, for 238 cases (a
 file, bands, a window, an output size, a resampling, an overview selection), the pixels and mask

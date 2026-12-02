@@ -12,12 +12,14 @@ Suites:
     summaries         ``terrio info`` and the pixels of every file vs GDAL (compare_with_gdal.py)
     subdatasets       netCDF groups and HDF5 datasets, one subdataset at a time (compare_with_gdal.py)
     histograms        ``terrio info --hist`` vs ``gdalinfo -hist`` (compare_hist_with_gdal.py)
+    vector-cursor     byte-bounded feature scans and named-layer rereads against OGR
     vector-roundtrip  vector files converted by terrio, read back by GDAL (compare_with_gdal.py)
     raster-roundtrip  raster drivers, GDAL writing and terrio reading and back (raster_roundtrip.py)
     windows           windowed and overview reads of GeoTIFFs, JPEG 2000 and raw-layout rasters
                       (compare_windows_with_gdal.py)
     ops               translate, warp, mosaic vs GDAL's tools (compare_ops_with_gdal.py)
     raster-masks      per-dataset masks in convert/warp, including COG overviews
+    integer-nodata-masks  exact signed and unsigned 64-bit TIFF nodata masks
     parquet-zstd      Zstandard GeoParquet pages read without the zstd C library vs GDAL
     catalogs          indexed real DEM mosaics and HTTP window I/O vs GDAL GTI
                       (compare_catalogs_with_gdal.py)
@@ -1162,6 +1164,37 @@ def suite_raster_masks(ctx):
         suite.cases.append(Case(result["name"].split()[0], result["name"], result["status"], result["detail"]))
     if code and not any(case.status == DIFFERS for case in suite.cases):
         suite.error = tail(err or out) or f"comparison exited {code}"
+    return suite
+
+
+def suite_integer_nodata_masks(ctx):
+    """Compare exact native TIFF integer masks with the GDAL mask band."""
+    suite = Suite("integer-nodata-masks", "Native integer nodata masks", "GDAL GetMaskBand",
+                  "Synthetic signed and unsigned 64-bit GeoTIFFs and real Landsat samples. "
+                  "Exact native pixels and masks for base resolution, windows, overviews and "
+                  "nearest reads, with an Average case checking nodata weights.")
+    missing = missing_modules("pytest", "terrio")
+    if missing:
+        suite.skipped = "needs the Python modules " + ", ".join(missing)
+        return suite
+    code, version, err = run([sys.executable, "-c",
+                             "from osgeo import gdal; print(gdal.VersionInfo('RELEASE_NAME'))"])
+    if code:
+        suite.error = tail(err)
+        return suite
+    suite.reference = "GDAL " + version.strip() + " GetMaskBand"
+    module = "test_integer_nodata_masks.py"
+    complete, detail = _pytest_module_conformance(
+        ctx, module, selection="test_native_integer_nodata_masks_match_gdal", expected_count=4)
+    suite.cases.append(Case("Synthetic GeoTIFF", "Native Int64/UInt64 samples and masks",
+                            IDENTICAL if complete else DIFFERS, detail))
+    if (Path(ctx.data) / "landsat7.tif").is_file():
+        complete, detail = _pytest_module_conformance(
+            ctx, module, selection="test_native_integer_nodata_masks_on_landsat_samples", expected_count=1)
+        status = IDENTICAL if complete else DIFFERS
+    else:
+        status, detail = NOT_COMPARED, "needs landsat7.tif"
+    suite.cases.append(Case("landsat7.tif", "UInt64 derivative of Landsat samples", status, detail))
     return suite
 
 
@@ -3502,6 +3535,39 @@ def suite_gpkg(ctx):
     return s
 
 
+def suite_vector_cursor(ctx):
+    """Compare Rust feature cursors with GDAL/OGR on real FlatGeobuf and GeoPackage files.
+
+    Args:
+        ctx: Conformance execution context.
+
+    Returns:
+        Suite: Declared field, CRS, native ID, value and ISO WKB comparisons.
+    """
+    suite = Suite("vector-cursor", "Declared vector feature cursors", "GDAL/OGR 3.12.1",
+                  "Real county and Natural Earth data. Field names and types, authority code, native IDs, "
+                  "values and ISO WKB checked on indexed/unindexed FlatGeobuf and GeoPackage.")
+    if missing_modules("osgeo"):
+        suite.skipped = "needs osgeo"
+        return suite
+    needed = ("UScounties.fgb", "countries.gpkg", "countries.geojson")
+    if missing := [name for name in needed if not os.path.isfile(os.path.join(ctx.data, name))]:
+        suite.skipped = "needs " + ", ".join(missing)
+        return suite
+    # Cargo runs the test from the package directory, so a relative data path would not resolve.
+    env = {"TERRIO_TEST_DATA": os.path.abspath(ctx.data), "GDAL_PYTHON": sys.executable}
+    code, out, err = run(["cargo", "test", "--locked", "-p", "terrio", "--test", "vector_cursor_reference",
+                          "--", "--ignored", "--nocapture"], env)
+    for name, label in (("UScounties.fgb", "Indexed FlatGeobuf"), ("countries.gpkg", "GeoPackage"),
+                        ("unindexed.fgb", "Unindexed FlatGeobuf")):
+        matched = next((line for line in out.splitlines() if f"{name}:" in line and "matched OGR" in line), None)
+        detail = matched.rsplit(": ", 1)[-1] if matched else tail(err or out, 5)
+        suite.cases.append(Case("Feature cursors", label, IDENTICAL if matched else DIFFERS, detail))
+    if code and all(case.status == IDENTICAL for case in suite.cases):
+        suite.error = tail(err or out)
+    return suite
+
+
 def suite_vector_ranges(ctx):
     """Compare STAC vector asset ranges with GDAL on Natural Earth point data.
 
@@ -4087,7 +4153,7 @@ def suite_vector_dataset(ctx):
         "GDAL vector concat, partition, set-field-type, make-point, create, export-schema, rename-layer, edit and update",
         "Natural Earth countries and places, US and Tennessee counties, Las Vegas roads and "
         "a GPS trace: OGR_SCHEMA members, created schemas, field type conversions, "
-        "GeoJSON list properties (types, and values converted and read back by GDAL), "
+        "GeoJSON and TopoJSON list properties (types, and values converted and read back by GDAL), "
         "concatenated, partitioned and point layers read back by GDAL. Values exact; "
         "coordinates of layers reprojected to a common CRS within 1e-9 (degrees) or 1e-6 "
         "(metres). Int16, Float32 and JSON subtypes stored without the subtype are within "
@@ -4727,6 +4793,7 @@ SUITES = OrderedDict(
         ("subdatasets", suite_subdatasets),
         ("histograms", suite_histograms),
         ("vector-roundtrip", suite_vector_roundtrip),
+        ("vector-cursor", suite_vector_cursor),
         ("pyogrio-buffers", suite_pyogrio_buffers),
         ("cad", suite_cad),
         ("cityjson", suite_cityjson),
@@ -4748,6 +4815,7 @@ SUITES = OrderedDict(
         ("windows", suite_windows),
         ("ops", suite_ops),
         ("raster-masks", suite_raster_masks),
+        ("integer-nodata-masks", suite_integer_nodata_masks),
         ("warp-policy", suite_warp_policy),
         ("benchmark-metadata", suite_benchmark_metadata),
         ("benchmark-compat", suite_benchmark_compat),
