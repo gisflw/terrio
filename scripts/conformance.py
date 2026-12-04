@@ -18,6 +18,7 @@ Suites:
                       (compare_windows_with_gdal.py)
     ops               translate, warp, mosaic vs GDAL's tools (compare_ops_with_gdal.py)
     raster-masks      per-dataset masks in convert/warp, including COG overviews
+    integer-nodata-masks  exact signed and unsigned 64-bit TIFF nodata masks
     parquet-zstd      Zstandard GeoParquet pages read without the zstd C library vs GDAL
     catalogs          indexed real DEM mosaics and HTTP window I/O vs GDAL GTI
                       (compare_catalogs_with_gdal.py)
@@ -54,6 +55,7 @@ Suites:
     coverage-simplify shared-edge topology-preserving coverage simplification
     vector-dataset    concat, partition, set-field-type, make-point, create, export-schema, rename-layer, edit, update
     schema-dimensions declared Z and M of generated empty FlatGeobuf layers, export-schema vs GDAL (osgeo)
+    flatgeobuf-output fixed-schema writes, unindexed order and spatial filters vs GDAL (osgeo)
     vector-geom       simplify, segmentize, hulls, swap-xy, set-geom-type, combine and sort vs
                       gdal vector and GEOS (compare_vector_geom_with_gdal.py)
     arrow             Arrow and GeoArrow export and import (compare_arrow_with_gdal.py)
@@ -1162,6 +1164,37 @@ def suite_raster_masks(ctx):
         suite.cases.append(Case(result["name"].split()[0], result["name"], result["status"], result["detail"]))
     if code and not any(case.status == DIFFERS for case in suite.cases):
         suite.error = tail(err or out) or f"comparison exited {code}"
+    return suite
+
+
+def suite_integer_nodata_masks(ctx):
+    """Compare exact native TIFF integer masks with the GDAL mask band."""
+    suite = Suite("integer-nodata-masks", "Native integer nodata masks", "GDAL GetMaskBand",
+                  "Synthetic signed and unsigned 64-bit GeoTIFFs and real Landsat samples. "
+                  "Exact native pixels and masks for base resolution, windows, overviews and "
+                  "nearest reads, with an Average case checking nodata weights.")
+    missing = missing_modules("pytest", "terrio")
+    if missing:
+        suite.skipped = "needs the Python modules " + ", ".join(missing)
+        return suite
+    code, version, err = run([sys.executable, "-c",
+                             "from osgeo import gdal; print(gdal.VersionInfo('RELEASE_NAME'))"])
+    if code:
+        suite.error = tail(err)
+        return suite
+    suite.reference = "GDAL " + version.strip() + " GetMaskBand"
+    module = "test_integer_nodata_masks.py"
+    complete, detail = _pytest_module_conformance(
+        ctx, module, selection="test_native_integer_nodata_masks_match_gdal", expected_count=4)
+    suite.cases.append(Case("Synthetic GeoTIFF", "Native Int64/UInt64 samples and masks",
+                            IDENTICAL if complete else DIFFERS, detail))
+    if (Path(ctx.data) / "landsat7.tif").is_file():
+        complete, detail = _pytest_module_conformance(
+            ctx, module, selection="test_native_integer_nodata_masks_on_landsat_samples", expected_count=1)
+        status = IDENTICAL if complete else DIFFERS
+    else:
+        status, detail = NOT_COMPARED, "needs landsat7.tif"
+    suite.cases.append(Case("landsat7.tif", "UInt64 derivative of Landsat samples", status, detail))
     return suite
 
 
@@ -4079,6 +4112,107 @@ def suite_schema_dimensions(ctx):
     return suite
 
 
+def suite_flatgeobuf_output(ctx):
+    """Read Terrio's fixed-schema FlatGeobuf files in GDAL/OGR."""
+    suite = Suite(
+        "flatgeobuf-output",
+        "Declared FlatGeobuf output",
+        "GDAL/OGR FlatGeobuf",
+        "Empty and populated Polygon ZM declarations, Int16, Float32 and Boolean subtypes, exact values and "
+        "coordinate bits. GDAL may expose native FlatGeobuf JSON as plain strings (for example, GDAL 3.10.3); "
+        "either String subtype is accepted if the JSON text is exact. The Rust tests assert the native JSON "
+        "column type. Ordered US county attributes and geometry, and indexed US county attributes and a spatial filter.",
+    )
+    if missing_modules("osgeo"):
+        suite.skipped = "needs GDAL Python bindings"
+        return suite
+    from osgeo import gdal, ogr
+
+    source = Path(ctx.data).resolve() / "UScounties.fgb"
+    if not source.is_file():
+        suite.skipped = "needs UScounties.fgb (scripts/fetch_test_data.sh)"
+        return suite
+    suite.reference = f"GDAL {gdal.__version__} (FlatGeobuf)"
+    # Prefer Cargo, which rebuilds the example when the source changed; a prebuilt example may be stale.
+    probe = Path(ctx.terrio).parent / "examples" / ("flatgeobuf_output.exe" if os.name == "nt" else "flatgeobuf_output")
+    if shutil.which("cargo"):
+        cmd = ["cargo", "run", "--release", "--locked", "-p", "terrio", "--example", "flatgeobuf_output", "--"]
+    elif probe.is_file():
+        cmd = [str(probe)]
+    else:
+        suite.skipped = "needs the flatgeobuf_output Rust example or Cargo"
+        return suite
+
+    def compare(group, case, actual, expected):
+        detail = "" if actual == expected else "GDAL-read result differs from the reference"
+        suite.cases.append(Case(group, case, IDENTICAL if not detail else DIFFERS, detail))
+
+    def read(layer):
+        layer.ResetReading()
+        return [(tuple(f.items().values()), bytes(f.GetGeometryRef().ExportToIsoWkb())) for f in layer]
+
+    with tempfile.TemporaryDirectory(prefix="terrio-fgb-output-") as tmp:
+        code, out, err = run([*cmd, str(source), tmp])
+        if code:
+            suite.error = tail(err or out)
+            return suite
+        try:
+            expected_fields = [
+                ("rank", ogr.OFTInteger, {ogr.OFSTInt16}, False),
+                ("level", ogr.OFTReal, {ogr.OFSTFloat32}, True),
+                ("active", ogr.OFTInteger, {ogr.OFSTBoolean}, True),
+                ("details", ogr.OFTString, {ogr.OFSTNone, ogr.OFSTJSON}, True),
+            ]
+            for name, count in (("empty.fgb", 0), ("outlets.fgb", 4)):
+                data = ogr.Open(str(Path(tmp, name)))
+                layer = data.GetLayer(0)
+                definition = layer.GetLayerDefn()
+                fields = [definition.GetFieldDefn(i) for i in range(definition.GetFieldCount())]
+                declarations = [
+                    (f.GetName(), f.GetType(), f.GetSubType() in subtypes, bool(f.IsNullable()))
+                    for f, (_, _, subtypes, _) in zip(fields, expected_fields)
+                ]
+                expected = [(n, t, True, nullable) for n, t, _, nullable in expected_fields]
+                compare("Declared schema", name,
+                        (layer.GetGeomType(), declarations, len(fields), layer.GetFeatureCount()),
+                        (ogr.wkbPolygonZM, expected, len(expected_fields), count))
+                if not count:
+                    continue
+                actual = [
+                    (f["rank"], f["level"], f["active"], f["details"],
+                     [struct.pack("<4d", *ring.GetPointZM(i)) for i in range(ring.GetPointCount())])
+                    for f in layer for ring in [f.GetGeometryRef().GetGeometryRef(0)]
+                ]
+                expected = []
+                for i in (2, 0, 9, 1):
+                    x = float(i) if i else -0.0
+                    points = [(x, 0.0, 5.0, -0.0), (x + 0.5, 0.0, 6.0, 2.0), (x + 0.5, 1.0, 7.0, 3.0), (x, 0.0, 1.0, 4.0)]
+                    expected.append((i - 32768, float(i) + 0.25 if i else -0.0, i % 2 == 0,
+                                     f'{{ "rank": {i} }}' if i != 9 else None,
+                                     [struct.pack("<4d", *p) for p in points]))
+                compare("Declared schema", "unindexed feature order, attributes and ZM coordinate bits", actual, expected)
+                compare("Declared schema", "Float32 negative zero", struct.pack("<d", actual[1][1]), struct.pack("<d", -0.0))
+
+            orig = ogr.Open(str(source))
+            ordered = ogr.Open(str(Path(tmp, "counties-ordered.fgb")))
+            indexed = ogr.Open(str(Path(tmp, "counties-indexed.fgb")))
+            orig_layer, ordered_layer, indexed_layer = [d.GetLayer(0) for d in (orig, ordered, indexed)]
+            expected = read(orig_layer)
+            compare("US counties", "unindexed feature order, attributes and geometry", read(ordered_layer), expected)
+            compare("US counties", "indexed attributes and geometry", sorted(read(indexed_layer), key=repr), sorted(expected, key=repr))
+            compare("US counties", "CRS", bool(indexed_layer.GetSpatialRef().IsSame(orig_layer.GetSpatialRef())), True)
+            for layer in (orig_layer, indexed_layer):
+                layer.SetSpatialFilterRect(-85.0, 35.0, -84.0, 36.0)
+            control = read(orig_layer)
+            if not control or len(control) == len(expected):
+                suite.error = "county spatial-filter comparison selected an empty or complete layer"
+            else:
+                compare("US counties", "indexed spatial filter", sorted(read(indexed_layer), key=repr), sorted(control, key=repr))
+        except (AttributeError, IndexError, RuntimeError, TypeError, ValueError) as exc:
+            suite.error = f"GDAL could not read the FlatGeobuf output: {exc}"
+    return suite
+
+
 def suite_vector_dataset(ctx):
     """Dataset-level vector commands against GDAL's gdal vector commands."""
     s = Suite(
@@ -4087,7 +4221,7 @@ def suite_vector_dataset(ctx):
         "GDAL vector concat, partition, set-field-type, make-point, create, export-schema, rename-layer, edit and update",
         "Natural Earth countries and places, US and Tennessee counties, Las Vegas roads and "
         "a GPS trace: OGR_SCHEMA members, created schemas, field type conversions, "
-        "GeoJSON list properties (types, and values converted and read back by GDAL), "
+        "GeoJSON and TopoJSON list properties (types, and values converted and read back by GDAL), "
         "concatenated, partitioned and point layers read back by GDAL. Values exact; "
         "coordinates of layers reprojected to a common CRS within 1e-9 (degrees) or 1e-6 "
         "(metres). Int16, Float32 and JSON subtypes stored without the subtype are within "
@@ -4748,6 +4882,7 @@ SUITES = OrderedDict(
         ("windows", suite_windows),
         ("ops", suite_ops),
         ("raster-masks", suite_raster_masks),
+        ("integer-nodata-masks", suite_integer_nodata_masks),
         ("warp-policy", suite_warp_policy),
         ("benchmark-metadata", suite_benchmark_metadata),
         ("benchmark-compat", suite_benchmark_compat),
@@ -4803,6 +4938,7 @@ SUITES = OrderedDict(
         ("vector-clip", suite_vector_clip),
         ("vector-dataset", suite_vector_dataset),
         ("schema-dimensions", suite_schema_dimensions),
+        ("flatgeobuf-output", suite_flatgeobuf_output),
         ("xlsx", suite_xlsx),
         ("xlsx-layout", suite_xlsx_layout),
         ("xlsx-workbook", suite_xlsx_workbook),
